@@ -1,0 +1,118 @@
+migration volume swarm -> PVC kubernetes
+fait le 12 mars, repris le 18 mars apres le crash du node worker-03
+
+contexte : on avait un stack docker swarm avec un service postgres qui montait un volume nommé "pg_data" sur le manager node. le volume etait local donc pas replique, ca posait des problemes depuis un moment. on passe sur kube avec un cluster k3s (3 noeuds : master-01, worker-01, worker-02).
+
+ETAPE 1 - snapshot du volume swarm
+
+d'abord verifier que le service est bien arrete sinon corruption garantie
+docker service scale myapp_postgres=0
+attendre que le container soit down (docker service ps myapp_postgres)
+ensuite on inspecte le volume pour trouver le mountpoint :
+docker volume inspect pg_data
+=> "Mountpoint": "/var/lib/docker/volumes/pg_data/_data"
+
+on tar le contenu :
+tar czf pg_data_backup.tar.gz -C /var/lib/docker/volumes/pg_data/_data .
+copie vers la machine locale ou directement vers le futur node kube selon la strat
+
+NOTE : si le volume est sur un noeud worker et pas le manager faut d'abord trouver sur quel noeud le container tournait avec docker service ps et se connecter en ssh dessus. on a perdu 2h a cause de ca le 12 mars.
+
+ETAPE 2 - StorageClass et PVC
+
+sur le cluster k3s la storageclass par defaut c'est "local-path" (provisionner rancher/local-path-provisioner). ca cree les PV automatiquement dans /var/lib/rancher/k3s/storage/ sur le noeud qui schedule le pod.
+
+probleme : local-path c'est du ReadWriteOnce, le pod postgres doit toujours atterrir sur le meme noeud sinon il peut pas monter le volume. on a mis un nodeSelector pour forcer sur worker-01.
+
+le PVC :
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-pvc
+  namespace: production
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 20Gi
+
+kubectl apply -f postgres-pvc.yaml
+le PVC reste en Pending jusqu'a ce qu'un pod le monte (c'est du provisionnement dynamique, normal)
+
+ETAPE 3 - restaurer les donnees
+
+la partie chiante. le PVC est Pending donc pas de dossier cree encore. faut d'abord deployer un pod temporaire qui monte le PVC juste pour trigger la creation du PV et copier les donnees dedans.
+
+pod temporaire :
+
+apiVersion: v1
+kind: Pod
+metadata:
+  name: restore-pod
+  namespace: production
+spec:
+  nodeSelector:
+    kubernetes.io/hostname: worker-01
+  containers:
+  - name: restore
+    image: busybox
+    command: ["sleep", "3600"]
+    volumeMounts:
+    - name: data
+      mountPath: /data
+  volumes:
+  - name: data
+    persistentVolumeClaim:
+      claimName: postgres-pvc
+
+kubectl apply -f restore-pod.yaml
+attendre que le pod soit Running (le PVC passe en Bound a ce moment)
+
+ensuite on copie les donnees :
+kubectl cp pg_data_backup.tar.gz production/restore-pod:/tmp/
+kubectl exec -n production restore-pod -- tar xzf /tmp/pg_data_backup.tar.gz -C /data
+
+verifier que les fichiers sont la :
+kubectl exec -n production restore-pod -- ls /data
+=> doit afficher PG_VERSION, base/, global/, pg_hba.conf etc
+
+supprimer le pod temporaire apres :
+kubectl delete pod restore-pod -n production
+
+ETAPE 4 - deployer postgres avec le PVC
+
+le deployment (ou StatefulSet, on a choisi StatefulSet pour la suite mais au moment de la migration on avait un Deployment, a corriger) :
+
+        volumeMounts:
+        - name: postgres-storage
+          mountPath: /var/lib/postgresql/data
+      volumes:
+      - name: postgres-storage
+        persistentVolumeClaim:
+          claimName: postgres-pvc
+
+attention au sous-dossier : l'image postgres officielle utilise /var/lib/postgresql/data mais elle cree un sous-dossier "pgdata" a l'interieur si la variable PGDATA est pas set. ca peut foutre en l'air la restauration si les fichiers sont pas au bon niveau. verifier avec PGDATA=/var/lib/postgresql/data/pgdata et s'assurer que le tar a bien restore dans le bon sous-dossier.
+
+on a eu une erreur "data directory has wrong ownership" au premier boot. c'est parce que busybox avait copie les fichiers en root et postgres tourne en uid 999. fix :
+kubectl exec -n production restore-pod -- chown -R 999:999 /data
+(faire ca avant de supprimer le pod temporaire, on a du le recree pour corriger)
+
+ETAPE 5 - verifications post migration
+
+kubectl exec -n production deploy/postgres -- psql -U postgres -c "\l"
+verifier que toutes les bases sont la
+
+checker les logs au demarrage :
+kubectl logs -n production deploy/postgres --previous (si le pod a redémarre)
+
+si tout est ok scale down le service swarm definitvement et supprimer le volume swarm apres quelques jours de stabilisation. pas avant.
+
+on a laisse le swarm tourner en parallele 4 jours. pas eu de probleme. volume swarm supprime le 22 mars.
+
+trucs a ne pas oublier :
+- les secrets (mot de passe postgres) migres via kubectl create secret, pas en clair dans le deployment
+- le service kube expose en ClusterIP, l'ingress nginx gere le routing externe
+- backup automatique pas encore en place sur kube, c'est le prochain chantier (voir ticket INFRA-204)
